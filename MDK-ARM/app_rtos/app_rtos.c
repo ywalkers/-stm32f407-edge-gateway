@@ -70,7 +70,7 @@ static volatile uint32_t rs485_uart_err_code = 0;
  * 为什么需要它：只有 [Modbus] RX 那一行的话，"没收到"和"收到了但 CRC 不对
  * 被静默丢弃"看起来一模一样，排查接线时没法区分。
  * 接线验证完改回 0。 */
-#define RS485_RX_DEBUG   1
+#define RS485_RX_DEBUG   0
 
 /* 网关周期下发状态 */
 static uint8_t gw_toggle_state = 0;
@@ -89,10 +89,11 @@ static uint8_t gw_toggle_state = 0;
  *   B. 线上根本没有电平变化（接线/共地/收发器问题）
  * 光看收发结果区分不出来，所以下面两个工具直接从引脚和寄存器层面取证。
  * 排查完成后把 RS485_PIN_DEBUG 改回 0。 */
-#define RS485_PIN_DEBUG          1   /* 1 = 每轮空转时采样 PA3 电平跳变并打印外设快照 */
-#define RS485_LOOPBACK_SELFTEST  1   /* 1 = 开机跑一次 PA2->PA3 回环自检 */
-#define RS485_TX_BEACON          1   /* 1 = 收不到数据时周期性往总线上发一段 ASCII，验证 A/B */
+#define RS485_PIN_DEBUG          0   /* 1 = 每轮空转时采样 PA3 电平跳变并打印外设快照 */
+#define RS485_LOOPBACK_SELFTEST  0   /* 1 = 开机跑一次 PA2->PA3 回环自检 */
+#define RS485_TX_BEACON          0   /* 1 = 收不到数据时周期性往总线上发一段 ASCII，验证 A/B */
 
+#if (RS485_PIN_DEBUG || RS485_TX_BEACON)
 /**
  * @brief 用内部上拉/下拉判断 PA3 是被驱动还是悬空
  * @param pu 上拉后的电平，pd 下拉后的电平
@@ -112,6 +113,7 @@ static void RS485_Pin_Drive_Test(uint32_t *pu, uint32_t *pd)
 
     GPIOA->PUPDR = pupd_save;
 }
+#endif  /* RS485_PIN_DEBUG || RS485_TX_BEACON */
 
 #if RS485_TX_BEACON
 /**
@@ -434,8 +436,12 @@ static void RS485_Process_Task(void *pvParameters)
     uint8_t local_buf[RS485_MAX_LEN];
     uint8_t resp[RS485_MAX_LEN];
     size_t  len;
+#if RS485_RX_DEBUG
     uint32_t last_err_cnt = 0U;
+#endif
+#if RS485_TX_BEACON
     uint32_t beacon_div   = 0U;
+#endif
 
     for(;;)
     {
@@ -1093,12 +1099,32 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
  */
 void RS485_Send_Data(uint8_t *data, uint16_t len)
 {
+    uint16_t i;
+    volatile uint32_t guard;
+
     HAL_GPIO_WritePin(RS485_EN_GPIO_Port, RS485_EN_Pin, GPIO_PIN_SET); // 进入发送态
 
-    HAL_UART_Transmit_DMA(&huart2, data, len);
+    /* DE 建立时间：MAX348x 数据手册典型 100ns，但光耦隔离型模块、
+     * 或者带自动收发的成品模块，实际要几十 µs 才真正打开输出级。
+     * 原来是 EN 拉高后立刻启动 DMA，第一两个字节可能就落在建立窗口里，
+     * 对端看到的是残帧。beacon 一直有这段延时，所以它收得到、应答收不到。 */
+    for (guard = 0U; guard < 600UL; guard++) { }
 
-    // 阻塞等待 TC 回调（HAL 保证此时最后一字节已真正发完）
-    xSemaphoreTake(RS485_Tx_Semaphore, portMAX_DELAY);
+    /* 裸寄存器逐字节发送。
+     * 为什么不用 HAL_UART_Transmit_DMA：DMA 路径依赖 TC 回调给信号量，
+     * 一旦回调不来整个 RS485 任务会永久阻塞；而且 9 个字节本来就只有
+     * 0.8ms，DMA 在这个长度上没有收益。beacon 已经证明这条路径可靠。 */
+    for (i = 0U; i < len; i++)
+    {
+        guard = 0U;
+        while ((USART2->SR & USART_SR_TXE) == 0U) { if (++guard > 2000000UL) { break; } }
+        USART2->DR = data[i];
+    }
+
+    /* 必须等 TC：TXE 只表示「DR 空了」，最后一个字节还在移位寄存器里。
+     * 这时立刻撤 DE，最后 1~2 个 bit 会被截断，对端看到 CRC 错。 */
+    guard = 0U;
+    while ((USART2->SR & USART_SR_TC) == 0U) { if (++guard > 2000000UL) { break; } }
 
     HAL_GPIO_WritePin(RS485_EN_GPIO_Port, RS485_EN_Pin, GPIO_PIN_RESET); // 切回接收态
 }

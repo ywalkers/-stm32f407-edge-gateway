@@ -12,7 +12,11 @@
  *        透传后，MCU 发的字节原样走 TCP，broker 回的字节从 USART3 吐出
  * ============================================================ */
 
-#define MQTT_BROKER  "broker.emqx.io"   /* 公共测试 broker */
+/* 自建 broker：香橙派 Zero3 上的 mosquitto（手机热点网段 10.20.21.x）。
+ * 注意手机热点是 DHCP，板子重连后这个 IP 可能变，
+ * 烧固件前先在板子上用 `ip a show wlan0 | grep inet` 确认一次。
+ * 原来指向公网 broker.emqx.io，改成内网地址后数据不再出公网。 */
+#define MQTT_BROKER  "10.20.21.192"
 
 /* ---- TLS 开关 ----
  * 1 = 走 8883 加密链路（推荐）；0 = 走 1883 明文。
