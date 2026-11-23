@@ -35,3 +35,4 @@ DebugConfig/
 Thumbs.db
 *~
 *.tmp
+MDK-ARM/upload/wifi_config.h
