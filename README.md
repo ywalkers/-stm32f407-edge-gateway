@@ -1,6 +1,6 @@
 # F407 多协议边缘网关（项目二）
 
-基于 **STM32F407VGT6 + FreeRTOS** 的多协议边缘计算网关：下行接入 **CAN 总线**温湿度节点与 **RS485（Modbus RTU）** 总线，边缘解析过滤后，上行通过 **ESP8266 Wi-Fi 透传 + 自主封装 MQTT** 推送到云端 Broker。
+基于 **STM32F407VGT6 + FreeRTOS** 的多协议边缘计算网关：下行接入 **CAN 总线**温湿度节点与 **RS485（Modbus RTU）** 总线，边缘解析过滤后，上行通过 **ESP8266 Wi-Fi 透传 + 自主封装 MQTT** 推送到云端 Broker；并支持**双分区 A/B 远程 OTA（失败自动回滚）**与 **W25Q16 日志式离线缓存（掉电持久化）**。
 
 ---
 
@@ -37,6 +37,7 @@
 | CAN 收发器 | TJA1050 | CAN 电平转换 |
 | RS485 收发器 | MAX485 / SP3485 | RS485 电平转换 |
 | Wi-Fi 模块 | ESP8266-01S（AT 固件） | MQTT 上行 |
+| 外部 Flash | W25Q16（2MB，SPI1：PA15/PB3/PB4/PB5） | OTA 暂存 + 离线缓存 |
 | 温湿度节点 | STM32F103C8T6 + DHT11 | CAN 数据源 |
 | 调试 | USB 转 TTL | USART1 printf |
 
@@ -65,13 +66,19 @@
 MDK-ARM/
 ├── app_rtos/
 │   └── app_rtos.c/h      # 任务编排、FreeRTOS 对象、中断回调、RS485 收发
+├── boot/                 # Bootloader：分区表/校验/跳转/回滚
+├── ota/
+│   └── ota.c/h           # HTTP 下载 + CRC32 + 写入非活动槽 + PENDING
 ├── interface/
 │   ├── Int_can.c/h       # CAN 初始化/过滤器/发送、网关下发命令
 │   ├── modbus.c/h        # Modbus RTU 从站（CRC16 + 0x03 读保持寄存器）
-│   └── edge.c/h          # 边缘计算：滑动平均/死区/告警/分钟统计
+│   ├── edge.c/h          # 边缘计算：滑动平均/死区/告警/分钟统计
+│   ├── w25q16.c/h        # W25Q16 SPI Flash 驱动（含总线互斥锁）
+│   ├── offline_cache.c/h # 日志式离线缓存（分区/记录/meta/Peek+Commit）
+│   └── time_sync.c/h     # SNTP 时间基准推算
 └── upload/
     ├── mqtt.c/h          # 自主封装 MQTT 3.1.1（CONNECT/PUBLISH/SUBSCRIBE/PINGREQ）
-    ├── esp8266.c/h       # ESP8266 AT 指令封装（WiFi/TCP/*TLS*/透传）
+    ├── esp8266.c/h       # ESP8266 AT 指令封装（WiFi/TCP/TLS/SNTP/透传）
     └── wifi_config.h     # Wi-Fi/MQTT 凭据（不进版本库）
 ```
 
@@ -81,7 +88,7 @@ MDK-ARM/
 |---|---|---|
 | `DataProc` | 2 | 消费 CAN 队列，解析温湿度 → JSON 入队 + 更新 Modbus 寄存器 |
 | `RS485Proc` | 2 | 消费消息缓冲，Modbus RTU 从站请求处理 |
-| `MqttProc` | 2 | ESP8266 连接管理 + 心跳保活 + MQTT 发布 |
+| `MqttProc` | 2 | ESP8266 连接管理 + 心跳保活 + MQTT 发布 + 缓存重发 + OTA 指令/回执 |
 | `GwCmd` | 1 | 周期下发 LED/上报周期命令到 F103 节点 |
 
 ---
@@ -166,6 +173,29 @@ MDK-ARM/
 
 ---
 
+### 4.5 远程 OTA（双分区 A/B 回滚）
+
+- **Flash 分区**（F407 1MB）：Bootloader 32KB @0x08000000 / 参数区 16KB @0x08008000 / App A 464KB @0x0800C000 / App B 512KB @0x08080000。
+- **控制面与数据面分离**：MQTT 只下发升级指令（`gw/node1/ota/cmd`，payload `{"ota":"http://..."}`），固件本体走 **HTTP GET 流式下载**；ESP8266-01S 内存小，不能用 `AT+HTTPCLIENT`，由固件自行发 GET 并跳过响应头。
+- **流程**：下载写入非活动槽 → 暂存回读重算 CRC32 → 只擦实际占用扇区 → 按字编程 → 内部 Flash 回验 → 参数区写 `PENDING` → 复位 → Bootloader 校验并跳转 → App 自检通过清标志；连续 3 次启动失败自动回滚。
+- **A/B 必须编译成两份不同链接地址的镜像**（`f407_A.bin` @0x0800C000 / `f407_B.bin` @0x08080000），云端下发需按当前槽配对；发错由 Bootloader 的"向量表必须落在本槽内"校验拦截并回滚。
+- 升级结果回执走 `gw/node1/ota/status`。
+
+### 4.6 离线缓存（W25Q16 日志式持久化）
+
+- **分区**（W25Q16 2MB）：OTA staging 448KB、缓存数据 512KB（128 × 4KB 扇区）、meta A/B，其余预留；与 OTA 共用 SPI1，驱动层加递归互斥锁。
+- **记录格式**：16B 头（magic/ver/topic/len/hdr_crc/seq/ts）+ payload + 2B data_crc，4 字节对齐；扇区带 16B 扇区头，meta A/B 追加 checkpoint。
+- **Peek + Commit**：PUBACK 回来才推进读指针；重连后先重发 pending，保证跨重连"至少一次"。
+- 时间戳取 SNTP（见 4.7），失败时 `ts=0`，靠 `seq` 保序、云端去重。
+- 缓存满时丢新帧并计数，不阻塞采集。
+
+### 4.7 时间同步（SNTP）
+
+- ESP8266 用 `AT+CIPSNTPCFG` 指向 `ntp.aliyun.com`，在进入透传前对时；`time_sync` 以 base_unix + `HAL_GetTick` 推算 UTC Unix 秒。
+- 上行 JSON 带 `ts`，缓存的是**采集时刻**而非发送时刻；已上板验证，误差约 2–3 s。
+
+---
+
 ## 5. 数据流
 
 **上行**：F103 温湿度 —CAN→ `DataProc` 解析 → 组装 JSON → `Upload_Queue` → `MqttProc` → MQTT PUBLISH → 云端
@@ -182,7 +212,12 @@ MDK-ARM/
 2. 重新生成代码；
 3. **Keil** 打开 `MDK-ARM/f407.uvprojx`，将以下源文件加入工程：
    - `MDK-ARM/interface/modbus.c`
-   - `MDK-ARM/interface/edge.c`（新增）
+   - `MDK-ARM/interface/edge.c`
+   - `MDK-ARM/interface/w25q16.c`
+   - `MDK-ARM/interface/offline_cache.c`
+   - `MDK-ARM/interface/time_sync.c`
+   - `MDK-ARM/ota/ota.c`
+   - `MDK-ARM/boot/boot_loader.c`（Bootloader 工程）
    - `MDK-ARM/upload/mqtt.c`
    - `MDK-ARM/upload/esp8266.c`
 4. 修改 `upload/wifi_config.h` 中的 `WIFI_SSID` / `WIFI_PASS`；
@@ -252,7 +287,11 @@ MDK-ARM/
 
  ## 9. 后续计划
 
-  - [ ] 增加 TLS 加密上行（ESP8266-01S 内存受限，待验证）
+  - [x] 双分区 A/B 远程 OTA + 失败自动回滚（双向往返已验证）
+  - [x] W25Q16 日志式离线缓存（掉电持久化）
+  - [x] SNTP 时间戳
+  - [x] TLS 链路加密（`ESP8266_USE_TLS`，ESP8266-01S 内存受限，待硬件长稳验证）
   - [ ] 支持多节点接入（CAN ID 表配置化）
-  - [ ] 增加参数持久化（W25Q16 掉电保存）
-  - [ ] OTA 升级失败自动回滚的硬件验证
+  - [ ] 自然语言控制（Orange Pi + LLM → MQTT `gw/node1/cmd`，方案已定、未写码）
+  - [ ] 修复 Keil Flash Download（当前用 ST-LINK_CLI 烧录）
+  - [ ] 经 Bootloader 启动时保留复位原因（HAL_RCC_DeInit 会清 RMVF）
