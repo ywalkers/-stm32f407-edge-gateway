@@ -37,7 +37,7 @@ void boot_param_default(boot_param_t *p)
     p->target_crc   = 0;
     p->boot_count   = 0;
     p->boot_max     = 3;            /* 新固件最多尝试启动 3 次 */
-    p->fw_version   = 0x01000000U;  /* 1.0.0 */
+    p->fw_version   = BOOT_FW_VERSION;
 
     p->crc = boot_crc32((const uint8_t *)p, sizeof(*p) - sizeof(uint32_t));
 }
@@ -64,15 +64,26 @@ uint8_t boot_param_read(boot_param_t *p)
 void boot_param_mark_ok(void)
 {
     boot_param_t p;
+    uint8_t need_write = 0;
 
     if (!boot_param_read(&p)) return;
 
-    /* 本来就是干净的（正常启动的常态），不要白擦一次 Flash */
-    if (p.boot_count == 0U && p.upgrade_flag == BOOT_FLAG_NONE) return;
+    /* 旧的启动计数 / 升级标志要清掉 */
+    if (p.boot_count != 0U || p.upgrade_flag != BOOT_FLAG_NONE) {
+        p.boot_count   = 0;
+        p.upgrade_flag = BOOT_FLAG_NONE;
+        need_write     = 1;
+    }
 
-    p.boot_count   = 0;
-    p.upgrade_flag = BOOT_FLAG_NONE;
-    boot_param_write(&p);
+    /* 固件版本和参数区里的不一致（通常是刚升级完）：同步一下，
+     * 否则启动日志和云端上报会一直显示旧版本号 */
+    if (p.fw_version != BOOT_FW_VERSION) {
+        p.fw_version = BOOT_FW_VERSION;
+        need_write   = 1;
+    }
+
+    /* 没有实际变化就不写，避免每次上电白擦一次 Flash */
+    if (need_write) boot_param_write(&p);
 }
 
 uint8_t boot_param_erase(void)

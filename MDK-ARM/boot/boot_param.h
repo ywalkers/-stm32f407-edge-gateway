@@ -19,6 +19,11 @@
 #define BOOT_PARAM_MAGIC   0x4F544131U   /* "OTA1" */
 #define BOOT_PARAM_VER     1U
 
+/* 当前固件版本号（0xMMmmpp：主.次.补丁）。
+ * 发版时改这里，App 启动时 boot_param_mark_ok() 会同步到参数区，
+ * 启动日志和云端上报都用这个值。 */
+#define BOOT_FW_VERSION    0x02000000U   /* 2.0.0 */
+
 typedef struct
 {
     uint32_t magic;          /* BOOT_PARAM_MAGIC */
