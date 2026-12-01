@@ -172,6 +172,9 @@ int main(void)
   MX_IWDG_Init();
 
   printf("--- F407 Gateway Started ---\r\n");
+  /* 编译时间戳：排查"板上跑的到底是不是刚编的固件"最省事的办法。
+   * 每次烧录后对比这里的时间，和 Keil Build Output 的时间对不上就是没烧进去。 */
+  printf("[boot] build: %s %s\r\n", __DATE__, __TIME__);
 
 #if APP_RUN_BY_BOOTLOADER
   /* 走到这里说明外设都初始化完了，算"自检通过"：
@@ -252,9 +255,30 @@ void SystemClock_Config(void)
   *         说明 LSI 时钟没有真正输出。此时若强行启动，IWDG 会按默认 /4 分频
   *         跑出约 0.5s 的超时，导致系统不停复位。所以同步失败时宁可不启动。
   */
+/* IWDG 配置值：改这里的话，下面的"已在运行"检测也要跟着改 */
+#define IWDG_PR_VAL    4U        /* LSI/64 = 500Hz */
+#define IWDG_RLR_VAL   4095U     /* 4095/500 ≈ 8.2s */
+
 void MX_IWDG_Init(void)
 {
   uint32_t spin;
+
+  /* 进入时先打一次原始状态，和失败时的打印对比就能判断"写没写进去" */
+  printf("[IWDG] init: PR=%lu RLR=%lu SR=0x%08lX\r\n",
+         (unsigned long)IWDG->PR, (unsigned long)IWDG->RLR,
+         (unsigned long)IWDG->SR);
+
+  /* 0. 先判断是不是"热复位"。
+   *    IWDG 启动后 PR/RLR 就被硬件锁死，只有**上电复位**能解锁；
+   *    按复位键、下载器复位、看门狗复位都会让它继续运行。
+   *    这时再写 PR/RLR 是无效的，PVU/RVU 永远等不到清零 ——
+   *    以前的 "PVU/RVU stuck, watchdog skipped" 就是这么来的。 */
+  if ((IWDG->PR  == IWDG_PR_VAL) && (IWDG->RLR == IWDG_RLR_VAL))
+  {
+    IWDG->KR = IWDG_KEY_RELOAD;      /* 已在按我们的配置运行，直接喂一次 */
+    printf("[IWDG] already running (warm reset), timeout ~8.2s\r\n");
+    return;
+  }
 
   /* 1. 使能 LSI 并等待就绪（有界等待，不依赖 HAL 时基） */
   __HAL_RCC_LSI_ENABLE();
@@ -268,25 +292,34 @@ void MX_IWDG_Init(void)
     return;
   }
 
-  /* 2. 解锁并配置：LSI/64 = 500Hz，4095 个计数 ≈ 8.2s */
-  IWDG->KR  = IWDG_KEY_WRITE_ACCESS_ENABLE;  /* 解锁，允许写 PR / RLR */
-  IWDG->PR  = 4;                             /* 预分频 4 → LSI/64 = 500Hz */
-  IWDG->RLR = 4095;                          /* 4095/500 ≈ 8.2s */
+  /* 2. LSI 才刚刚 ready，内部振荡还没稳定。立刻写 IWDG 会让同步器
+   *    一直挂着（SR 的 PVU/RVU 清不掉，PR 读回来还是 0）——实测就卡在这。
+   *    这里用忙等而不是 HAL_Delay，避免依赖 SysTick 中断是否已使能。 */
+  for (spin = 0U; spin < 2000000U; spin++) { __NOP(); }
 
-  /* 3. 等 PVU / RVU 同步完成（同样用有界等待） */
-  for (spin = 0U; spin < 200000U; spin++)
+  /* 3. 解锁并配置。每次写前都重新解锁（兼容部分芯片的时序要求） */
+  IWDG->KR  = IWDG_KEY_WRITE_ACCESS_ENABLE;
+  IWDG->PR  = IWDG_PR_VAL;
+  IWDG->KR  = IWDG_KEY_WRITE_ACCESS_ENABLE;
+  IWDG->RLR = IWDG_RLR_VAL;
+
+  /* 4. 等 PVU / RVU 同步完成 */
+  for (spin = 0U; spin < 5000000U; spin++)
   {
     if ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) == 0U) break;
   }
 
   if ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U)
   {
-    /* 配置没落进 IWDG：启动会按默认 /4 分频跑 ~0.5s，必然误复位 */
-    printf("[IWDG] PVU/RVU stuck (LSI dead?), watchdog skipped\r\n");
+    /* 实测：PR 读回 0、SR 停在 0x3，LSI 就绪、调试未冻结、等待 120ms 也无效。
+     * 结论是按当前软硬件条件这颗 IWDG 无法完成配置，由 app 层的软件看门狗兜底。 */
+    printf("[IWDG] PVU/RVU stuck: SR=0x%08lX PR=%lu LSI_CSR=0x%08lX -> software WDG active\r\n",
+           (unsigned long)IWDG->SR, (unsigned long)IWDG->PR,
+           (unsigned long)RCC->CSR);
     return;
   }
 
-  /* 4. 先喂一次，再启动（启动后无法软件关闭） */
+  /* 5. 先喂一次，再启动（启动后无法软件关闭） */
   IWDG->KR = IWDG_KEY_RELOAD;
   IWDG->KR = IWDG_KEY_ENABLE;
 

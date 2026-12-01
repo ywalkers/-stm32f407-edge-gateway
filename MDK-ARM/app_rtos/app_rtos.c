@@ -27,14 +27,49 @@ SemaphoreHandle_t    RS485_Tx_Semaphore = NULL;
 SemaphoreHandle_t    Print_Mutex        = NULL;
 QueueHandle_t        Upload_Queue       = NULL;   /* 上行 JSON 队列：DataProc -> Mqtt 任务 */
 
-/* ---- MQTT 主题 ---- */
-#define TOPIC_SENSOR   "gw/node1/sensor"
-#define TOPIC_ONLINE   "gw/node1/online"
-#define TOPIC_CMD      "gw/node1/cmd"      /* 云端下发控制命令 */
-#define TOPIC_ALARM    "gw/node1/alarm"    /* 边缘告警（高温/低温/恢复） */
-#define TOPIC_STATS    "gw/node1/stats"    /* 分钟级统计 */
-#define TOPIC_OTA      "gw/node1/ota/cmd"  /* 云端下发升级指令 {"ota":"http://..."} */
-#define TOPIC_OTA_ST   "gw/node1/ota/status" /* 升级进度回执 */
+/* ---- 设备唯一标识 ----
+ * STM32F407 的 96 位 UID 在 0x1FFF7A10，取低 32 位做 8 位十六进制串。
+ *
+ * 为什么必须用 UID 而不是写死：
+ *   MQTT 规定同一个 client_id 只能有一条连接，写死的话两台设备一起上电
+ *   会互相踢下线；主题写死则云端分不清数据来自哪台设备。
+ * 每台设备用自己的 UID 生成 client_id 和主题前缀，部署多少台都不冲突。
+ */
+static char g_dev_id[9];              /* 8 位十六进制 + '\0' */
+static char g_client_id[16];          /* "gw-" + 8 位 */
+static char g_topic_sensor[48];
+static char g_topic_online[48];
+static char g_topic_cmd[48];
+static char g_topic_alarm[48];
+static char g_topic_stats[48];
+static char g_topic_ota[48];
+static char g_topic_ota_st[48];
+
+/* ---- MQTT 主题（运行时生成，引用方式保持不变） ---- */
+#define TOPIC_SENSOR   g_topic_sensor
+#define TOPIC_ONLINE   g_topic_online
+#define TOPIC_CMD      g_topic_cmd      /* 云端下发控制命令 */
+#define TOPIC_ALARM    g_topic_alarm    /* 边缘告警（高温/低温/恢复） */
+#define TOPIC_STATS    g_topic_stats    /* 分钟级统计 */
+#define TOPIC_OTA      g_topic_ota      /* 云端下发升级指令 {"ota":"http://..."} */
+#define TOPIC_OTA_ST   g_topic_ota_st   /* 升级进度回执 */
+
+/* 生成设备 ID 和全部主题；必须在创建任务之前调用 */
+static void Device_ID_Init(void)
+{
+    const uint32_t *uid = (const uint32_t *)0x1FFF7A10UL;
+
+    snprintf(g_dev_id, sizeof(g_dev_id), "%08lX", (unsigned long)uid[0]);
+
+    snprintf(g_client_id,   sizeof(g_client_id),   "gw-%s", g_dev_id);
+    snprintf(g_topic_sensor, sizeof(g_topic_sensor), "gw/%s/sensor",     g_dev_id);
+    snprintf(g_topic_online, sizeof(g_topic_online), "gw/%s/online",     g_dev_id);
+    snprintf(g_topic_cmd,    sizeof(g_topic_cmd),    "gw/%s/cmd",        g_dev_id);
+    snprintf(g_topic_alarm,  sizeof(g_topic_alarm),  "gw/%s/alarm",      g_dev_id);
+    snprintf(g_topic_stats,  sizeof(g_topic_stats),  "gw/%s/stats",      g_dev_id);
+    snprintf(g_topic_ota,    sizeof(g_topic_ota),    "gw/%s/ota/cmd",    g_dev_id);
+    snprintf(g_topic_ota_st, sizeof(g_topic_ota_st), "gw/%s/ota/status", g_dev_id);
+}
 
 /* ---- 上行队列元素：带上主题，让同一队列能承载不同类型消息 ---- */
 typedef struct {
@@ -291,7 +326,15 @@ static void Watchdog_Task(void *pvParameters)
 
         if (all_alive)
         {
-            IWDG_Feed();   /* 全部存活才喂狗 */
+            IWDG_Feed();   /* 全部存活才喂狗；IWDG 未启用时这句无副作用 */
+        }
+        else
+        {
+            /* 软件看门狗兜底。
+             * 本项目的硬件 IWDG 在部分芯片上 PVU/RVU 永远清不掉（写不进 PR/RLR），
+             * 所以不能只依赖它。这里直接软复位，至少能抓住"任务卡死"这一类故障。
+             * 不用 printf —— 卡死的任务可能正持有日志互斥量，打印会死锁。 */
+            NVIC_SystemReset();
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));   /* 1s 检查一次 */
@@ -362,12 +405,47 @@ static void Data_Process_Task(void *pvParameters)
                     LOG("[GW RX] Node %d -> Temp: %.1f C, Humi: %.1f%%\r\n",
                         msg.RxHeader.StdId, raw_temp, raw_humi);
 
+                    /* 主站通过 Modbus 下发的时间戳（寄存器 7/8）：
+                     * 现场没有外网时 SNTP 不可用，这个就是唯一的对时途径。
+                     * 建议主站用 0x10 一次写两个寄存器，避免只更新一半。 */
+                    if (mb_time_pending) {
+                        mb_time_pending = 0;
+                        uint32_t ts = ((uint32_t)(uint16_t)mb_hold_reg[MB_REG_TIME_HI] << 16)
+                                    |  (uint32_t)(uint16_t)mb_hold_reg[MB_REG_TIME_LO];
+                        if (ts >= 1577836800UL) {          /* 2020-01-01 之后才认 */
+                            Time_Sync_Set(ts);
+                            LOG("[TIME] set from Modbus: %lu\r\n", (unsigned long)ts);
+                        } else {
+                            LOG("[TIME] invalid ts from Modbus: %lu\r\n", (unsigned long)ts);
+                        }
+                    }
+
+                    /* RS485 主站用 0x06 改过阈值/周期后，在这里统一生效 */
+                    if (mb_cfg_dirty) {
+                        mb_cfg_dirty = 0;
+                        if (Edge_SetThreshold(mb_hold_reg[MB_REG_ALARM_HI] / 10.0f,
+                                              mb_hold_reg[MB_REG_ALARM_LO] / 10.0f)) {
+                            LOG("[EDGE] threshold updated: hi=%.1fC lo=%.1fC\r\n",
+                                mb_hold_reg[MB_REG_ALARM_HI] / 10.0f,
+                                mb_hold_reg[MB_REG_ALARM_LO] / 10.0f);
+                        } else {
+                            LOG("[EDGE] threshold rejected (hi<=lo)\r\n");
+                        }
+                    }
+
                     /* 边缘处理：滑动平均 + 死区过滤 + 阈值告警 */
                     rep = Edge_Process(raw_temp, raw_humi, &ft, &fh, &atype, &alarm_val);
 
                     /* Modbus 寄存器用滤波后的值，RS485 主站读到的是平滑数据 */
                     mb_hold_reg[MB_REG_TEMP] = (int16_t)(ft * 10.0f);
                     mb_hold_reg[MB_REG_HUMI] = (int16_t)(fh * 10.0f);
+                    /* 输入寄存器（0x04）同步一份，主站用哪种读法都能拿到 */
+                    mb_input_reg[MB_IN_TEMP] = mb_hold_reg[MB_REG_TEMP];
+                    mb_input_reg[MB_IN_HUMI] = mb_hold_reg[MB_REG_HUMI];
+                    mb_input_reg[MB_IN_ALARM_STATE] = (int16_t)atype;
+                    /* 采样序号最后递增：主站看到序号变了，说明这次的数据是完整新的一帧，
+                     * 避免读到"温度已更新、湿度还是旧的"这种半新半旧的组合 */
+                    mb_hold_reg[MB_REG_SEQ]++;
 
                     if (rep == EDGE_REPORT_DATA) {
                         it.topic = 0;
@@ -507,6 +585,12 @@ static void RS485_Process_Task(void *pvParameters)
 #endif
 
         /* Modbus RTU 从站：CRC 校验 + 生成响应 */
+        if (len >= 6U)
+            LOG("[MB] len=%u func=%02X addr=%u val=%u\r\n", (unsigned)len,
+                local_buf[1],
+                (unsigned)(((uint16_t)local_buf[2] << 8) | local_buf[3]),
+                (unsigned)(((uint16_t)local_buf[4] << 8) | local_buf[5]));
+
         uint16_t resp_len = Modbus_Process(local_buf, (uint16_t)len, resp);
         if (resp_len > 0)
         {
@@ -522,19 +606,60 @@ static void RS485_Process_Task(void *pvParameters)
  *        替代原来 main 里那段代码——vTaskStartScheduler() 不返回，
  *        main 的 while(1) 是死代码，周期下发必须放在任务里
  */
+/* 打印所有任务的栈高水位
+ *   usStackHighWaterMark 是"历史最小剩余栈"，单位 StackType_t（4 字节）。
+ *   这个值比"当前剩余栈"更有用：它记录的是最坏情况，能提前发现栈快溢出的任务。
+ *   判据：剩余长期低于任务栈总量的 15%，就该怀疑有溢出风险。 */
+void Print_Task_Stacks(void)
+{
+    static TaskStatus_t st[10];     /* static：省下 80 字节任务栈，只有本任务调用 */
+    UBaseType_t  n = uxTaskGetSystemState(st, 10, NULL);
+
+    LOG("[STACK] task          free(words)\r\n");
+    for (UBaseType_t i = 0; i < n; i++) {
+        LOG("[STACK] %-13s %4u\r\n",
+            st[i].pcTaskName, (unsigned)st[i].usStackHighWaterMark);
+    }
+}
+
 static void Gateway_Cmd_Task(void *pvParameters)
 {
+    uint8_t stack_dump_tick = 0;
+
     for(;;)
     {
         WDT_Alive(WDT_GW_CMD);   /* 打心跳（周期 5s，小于 6s 判定阈值） */
         vTaskDelay(pdMS_TO_TICKS(5000));
+
+        /* 每 60 秒打一次任务栈水位，长期观察哪个任务在变紧 */
+        if (++stack_dump_tick >= 12) {
+            stack_dump_tick = 0;
+            Print_Task_Stacks();
+        }
+
+        /* Modbus 配置落盘：主站用 0x06 改过参数后置 pending，
+         * 这里每 5 秒检查一次，避免连续写参数时反复擦 Flash 磨损寿命 */
+        if (mb_cfg_save_pending) {
+            if (Modbus_CfgSave()) {
+                mb_cfg_save_pending = 0;
+                LOG("[MB] config saved: hi=%d lo=%d period=%d\r\n",
+                    mb_hold_reg[MB_REG_ALARM_HI],
+                    mb_hold_reg[MB_REG_ALARM_LO],
+                    mb_hold_reg[MB_REG_PERIOD]);
+            } else {
+                LOG("[MB] config save FAILED\r\n");
+            }
+        }
 
         gw_toggle_state = !gw_toggle_state;
 
         Gateway_Send_Cmd(1, 0x03, gw_toggle_state);
         LOG("[GW TX] Sent LED CMD: %d\r\n", gw_toggle_state);
 
-        uint16_t new_delay = gw_toggle_state ? 500 : 2000;
+        /* 采集周期改由 Modbus 保持寄存器控制（0x06 写入 MB_REG_PERIOD），
+         * 主站改了立刻生效；寄存器值非法时回落到 2000ms */
+        uint16_t new_delay = (uint16_t)mb_hold_reg[MB_REG_PERIOD];
+        if (new_delay < 100) new_delay = 2000;
         Gateway_Send_Cmd(1, 0x02, new_delay);
         LOG("[GW TX] Sent Delay CMD: %d ms\r\n", new_delay);
     }
@@ -703,7 +828,7 @@ static void Mqtt_Upload_Task(void *pvParameters)
         if (ok) {
             /* LWT：异常掉线时由 broker 代发 {"online":0}，与正常的 {"online":1} 配对 */
             /* 凭据在 wifi_config.h；公共 broker 匿名时 MQTT_USER/PASS 为 NULL */
-            MQTT_Connect(&g_mqtt, "f407_gw", MQTT_USER, MQTT_PASS, 60,
+            MQTT_Connect(&g_mqtt, g_client_id, MQTT_USER, MQTT_PASS, 60,
                          TOPIC_ONLINE, "{\"online\":0}");
             LOG("[MQTT] CONNECT sent, waiting CONNACK...\r\n");
 
@@ -753,6 +878,14 @@ static void Mqtt_Upload_Task(void *pvParameters)
         {
             WDT_Alive(WDT_MQTT_PROC);   /* 内层循环打心跳（50ms 周期） */
             uint32_t now = HAL_GetTick();
+
+            /* 对端关闭了 TCP：模块在串口吐出 "CLOSED"，中断里已置标志。
+             * 立刻重连，不用等 QoS1 重传耗尽那 9 秒——那段时间发的数据全是白丢。 */
+            if (esp_link_lost) {
+                esp_link_lost = 0;
+                LOG("[MQTT] link closed by peer, reconnect\r\n");
+                break;
+            }
 
             /* 0. 云端下发了升级指令：回执一条，然后把 ESP8266 整个抢过来下载固件。
              *    下载成功后 ota_run_url() 内部直接 NVIC_SystemReset()，不会再回来；
@@ -951,7 +1084,15 @@ void App_RTOS_Init(void)
 {
     printf("--- System OS Initializing... ---\r\n");
 
+    /* 先用 MCU 唯一 ID 生成设备标识和主题，后面的任务都依赖它 */
+    Device_ID_Init();
+    printf("[DEV] id=%s client_id=%s topic=%s\r\n", g_dev_id, g_client_id, g_topic_sensor);
+
+    Modbus_CfgLoad();                            /* 先从 W25Q16 恢复主站改过的配置 */
     Edge_Init();                                 /* 边缘计算模块上电初始化 */
+    /* 用保持寄存器里的配置覆盖默认值：主站改过的阈值随断电重启也能带回来 */
+    Edge_SetThreshold(mb_hold_reg[MB_REG_ALARM_HI] / 10.0f,
+                      mb_hold_reg[MB_REG_ALARM_LO] / 10.0f);
 
     Print_Mutex         = xSemaphoreCreateMutex();
     CAN_Msg_Queue      = xQueueCreate(10, sizeof(CAN_REC_MSG));
@@ -998,10 +1139,15 @@ void App_RTOS_Init(void)
     // 创建任务（数字越大优先级越高）
     xTaskCreate(Data_Process_Task,  "DataProc",  512, NULL, 2, NULL);
     xTaskCreate(RS485_Process_Task, "RS485Proc", 512, NULL, 2, NULL);
-    xTaskCreate(Gateway_Cmd_Task,   "GwCmd",     256, NULL, 1, NULL);
+    /* GwCmd 要跑 Flash 擦写、日志格式化、栈统计，原来 256 只剩 81 字，
+     * 加到 384 留出安全余量（F407 有 192KB RAM，不心疼这 512 字节） */
+    xTaskCreate(Gateway_Cmd_Task,   "GwCmd",     384, NULL, 1, NULL);
     xTaskCreate(Mqtt_Upload_Task,   "MqttProc",  512, NULL, 2, NULL);
     // 看门狗监控任务：优先级最低，所有业务任务存活才喂 IWDG
-    xTaskCreate(Watchdog_Task,      "Watchdog",  256, NULL, 0, NULL);
+    /* 优先级必须高于所有业务任务(2)：否则某个任务死循环不阻塞时，
+     * 它会一直占着 CPU，看门狗任务永远轮不到，软件看门狗就形同虚设。
+     * 它每 1s 才醒一次，开销可以忽略。 */
+    xTaskCreate(Watchdog_Task,      "Watchdog",  256, NULL, 3, NULL);
 
     printf("--- RS485 MessageBuffer Engine Started! ---\r\n");
     printf("--- OS Scheduler Started! ---\r\n");

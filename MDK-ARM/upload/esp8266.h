@@ -12,11 +12,23 @@
  *        透传后，MCU 发的字节原样走 TCP，broker 回的字节从 USART3 吐出
  * ============================================================ */
 
-/* 自建 broker：香橙派 Zero3 上的 mosquitto（手机热点网段 10.20.21.x）。
- * 注意手机热点是 DHCP，板子重连后这个 IP 可能变，
- * 烧固件前先在板子上用 `ip a show wlan0 | grep inet` 确认一次。
- * 原来指向公网 broker.emqx.io，改成内网地址后数据不再出公网。 */
-#define MQTT_BROKER  "10.20.21.192"
+/* Broker 地址：两种接法二选一，切换时只改下面那行 #define。
+ *
+ *   PUBLIC —— 公网测试 broker，不连自己的电脑时用。
+ *     缺点：全世界都在用，别人能订阅你的数据、也能往你的主题发指令；
+ *           公共服务器还有连接数/带宽限制，会被动断开（实测十几分钟就掉）。
+ *           客户端订阅请用 gw/node1/#，不要用 "#"，否则满屏都是别人的消息。
+ *
+ *   LOCAL  —— 自己电脑上跑的 mosquitto（Windows 移动热点）。
+ *     电脑开热点后 IP 固定是 192.168.137.1，不用每次查。
+ *     若改用香橙派 Zero3 做 broker，把地址换成 Zero3 的局域网 IP
+ *     （手机热点是 DHCP，Zero3 重连后 IP 可能变，用 `hostname -I` 确认）。 */
+#define MQTT_BROKER_PUBLIC  "broker.emqx.io"
+#define MQTT_BROKER_LOCAL   "192.168.137.1"
+
+/* ↓↓↓ 切换在这里 ↓↓↓ */
+/* #define MQTT_BROKER  MQTT_BROKER_PUBLIC */
+#define MQTT_BROKER  MQTT_BROKER_LOCAL
 
 /* ---- TLS 开关 ----
  * 1 = 走 8883 加密链路（推荐）；0 = 走 1883 明文。
@@ -48,6 +60,10 @@ uint8_t ESP8266_OpenTCP(const char *ip, uint16_t port);
 
 /* 进入透传模式（CIPMODE=1 + CIPSEND，等到 ">"） */
 uint8_t ESP8266_EnterTransparent(void);
+
+/* 透传期间对端关闭了 TCP（模块吐出 "CLOSED"）时置 1。
+ * 任务层看到后应立刻重置会话并重连，不要等 QoS1 重传耗尽。 */
+extern volatile uint8_t esp_link_lost;
 
 /* 透传发送：直接写 USART3（作为 MQTT 的 send 回调） */
 void ESP8266_Send(const uint8_t *data, uint16_t len);

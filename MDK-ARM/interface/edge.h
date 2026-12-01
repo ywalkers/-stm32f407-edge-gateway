@@ -18,6 +18,12 @@ typedef enum {
 /* 初始化（上电调用一次） */
 void Edge_Init(void);
 
+/* 运行时设置告警阈值（Modbus 主站用 0x06 写入后由应用层调用）
+ *   hi : 高温阈值 °C
+ *   lo : 低温阈值 °C
+ * 返回 1 = 已应用；0 = 值非法（hi <= lo），保持原值不变。 */
+uint8_t Edge_SetThreshold(float hi, float lo);
+
 /* 处理一次采样
  *   raw_t/raw_h : 原始温湿度
  *   out_t/out_h : 滤波后的温湿度（供上报和 Modbus 寄存器）

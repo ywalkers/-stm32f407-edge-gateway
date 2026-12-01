@@ -14,10 +14,15 @@
 #define EDGE_WIN          8       /* 滑动平均窗口（8 次采样） */
 #define EDGE_DEAD_T       0.2f    /* 温度死区：变化 < 0.2°C 不上报 */
 #define EDGE_DEAD_H       1.0f    /* 湿度死区：变化 < 1.0% 不上报 */
-#define EDGE_T_HIGH       30.0f   /* 高温告警阈值 */
-#define EDGE_T_LOW        5.0f    /* 低温告警阈值 */
 #define EDGE_HYST         1.0f    /* 告警滞回带，防抖 */
 #define EDGE_STATS_N      30      /* 每 30 次采样出一份统计（2s x 30 = 60s） */
+
+/* 告警阈值改为运行时变量：Modbus 主站可以通过 0x06 写寄存器 2/3 修改，
+ * 由应用层调用 Edge_SetThreshold() 生效，不用重新烧固件。 */
+#define EDGE_T_HIGH_DEF   30.0f
+#define EDGE_T_LOW_DEF    5.0f
+static float edge_t_high = EDGE_T_HIGH_DEF;
+static float edge_t_low  = EDGE_T_LOW_DEF;
 
 static float   t_buf[EDGE_WIN];
 static float   h_buf[EDGE_WIN];
@@ -43,6 +48,9 @@ static float fabs_f(float x)
 
 void Edge_Init(void)
 {
+    edge_t_high = EDGE_T_HIGH_DEF;
+    edge_t_low  = EDGE_T_LOW_DEF;
+
     memset(t_buf, 0, sizeof(t_buf));
     memset(h_buf, 0, sizeof(h_buf));
     win_idx = 0;
@@ -54,6 +62,16 @@ void Edge_Init(void)
     stat_t_min = stat_t_max = stat_t_sum = 0.0f;
     stat_h_min = stat_h_max = stat_h_sum = 0.0f;
     stat_cnt = 0;
+}
+
+uint8_t Edge_SetThreshold(float hi, float lo)
+{
+    if (hi <= lo) return 0;          /* 高温阈值必须大于低温，否则拒绝 */
+    edge_t_high = hi;
+    edge_t_low  = lo;
+    alarm_on    = 0;                 /* 阈值变了，旧的告警状态作废，重新判断 */
+    alarm_type  = 0;
+    return 1;
 }
 
 static void win_push(float t, float h)
@@ -103,8 +121,8 @@ edge_report_t Edge_Process(float raw_t, float raw_h,
 
     /* 3. 阈值告警（带滞回）：只在「进入」和「退出」告警时各报一次 */
     if (!alarm_on) {
-        if (t > EDGE_T_HIGH)      { alarm_on = 1; alarm_type = 1; }
-        else if (t < EDGE_T_LOW)  { alarm_on = 1; alarm_type = 2; }
+        if (t > edge_t_high)      { alarm_on = 1; alarm_type = 1; }
+        else if (t < edge_t_low)  { alarm_on = 1; alarm_type = 2; }
         if (alarm_on) {
             *atype     = alarm_type;
             *alarm_val = t;
@@ -116,8 +134,8 @@ edge_report_t Edge_Process(float raw_t, float raw_h,
     } else {
         uint8_t recover = 0;
 
-        if (alarm_type == 1 && t < EDGE_T_HIGH - EDGE_HYST) recover = 1;
-        if (alarm_type == 2 && t > EDGE_T_LOW + EDGE_HYST)  recover = 1;
+        if (alarm_type == 1 && t < edge_t_high - EDGE_HYST) recover = 1;
+        if (alarm_type == 2 && t > edge_t_low + EDGE_HYST)  recover = 1;
 
         if (recover) {
             alarm_on   = 0;

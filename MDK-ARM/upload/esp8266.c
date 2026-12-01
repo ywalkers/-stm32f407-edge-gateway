@@ -19,6 +19,27 @@ static uint8_t  esp_rx_byte;                              /* 中断接收的单�
 static uint8_t  esp_rx[ESP_RX_SIZE];                      /* AT 阶段响应缓冲 */
 static volatile uint16_t esp_rx_head = 0;                 /* 已接收字节数 */
 static volatile uint8_t  esp_transparent = 0;             /* 1=已进入透传 */
+volatile uint8_t         esp_link_lost   = 0;             /* 1=对端关闭了 TCP，等待任务层重连 */
+
+/* 透传模式下模块会在串口输出 "CLOSED" 表示 TCP 被对端断开。
+ * 不处理的话 MCU 会继续发数据、全部丢弃，要等 QoS1 重传耗尽（约 9 秒）才发现。
+ * 这里逐字节匹配，命中就置标志并退出透传状态，由任务层立刻重连。
+ * 注意：本函数在 USART 接收中断里调用，不能 printf。 */
+static void esp_check_closed(uint8_t ch)
+{
+    static const char k_closed[] = "CLOSED";
+    static uint8_t pos = 0;
+
+    if (ch == (uint8_t)k_closed[pos]) {
+        if (k_closed[++pos] == '\0') {
+            pos = 0;
+            esp_transparent = 0;      /* 模块已回到 AT 模式 */
+            esp_link_lost   = 1;      /* 交给任务层处理 */
+        }
+    } else {
+        pos = (ch == (uint8_t)k_closed[0]) ? 1u : 0u;
+    }
+}
 
 /* ---- OTA 原始数据接收 ----
  * 用 lwrb 替代手写环形缓冲：
@@ -29,6 +50,46 @@ static volatile uint8_t  esp_transparent = 0;             /* 1=已进入透传 *
 static uint8_t  esp_raw_buf[ESP_RAW_BUF_SIZE];
 static lwrb_t   esp_raw_rb;
 static volatile uint8_t esp_raw_mode = 0;
+
+/* ---- 模块硬复位（PC5 -> ESP8266 CH_PD/EN） ----
+ * MCU 因看门狗/OTA/掉电复位时，模块往往没断电，还停在透传模式：
+ * 此时 AT 进不去（被当业务数据发走），+++ 也可能被正在传输的 TCP 数据打断。
+ * 把 EN 接到 MCU 的 GPIO 后，直接给模块断电重启——不依赖模块当前状态，
+ * 是唯一可靠的恢复手段。 */
+#define ESP_EN_PORT   GPIOC
+#define ESP_EN_PIN    GPIO_PIN_5
+
+static void esp_en_init(void)
+{
+    static uint8_t inited = 0;
+    if (inited) return;
+
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    HAL_GPIO_WritePin(ESP_EN_PORT, ESP_EN_PIN, GPIO_PIN_SET);   /* 先置高，避免配置瞬间把模块拉低 */
+
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin   = ESP_EN_PIN;
+    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull  = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(ESP_EN_PORT, &gpio);
+
+    inited = 1;
+}
+
+/* 断电 300ms 再上电，把模块拉回干净的 AT 模式 */
+static void esp_hard_reset(void)
+{
+    esp_en_init();
+
+    HAL_GPIO_WritePin(ESP_EN_PORT, ESP_EN_PIN, GPIO_PIN_RESET);
+    HAL_Delay(300);                  /* 断电 300ms，确保真正掉电 */
+    esp_rx_head = 0;
+
+    HAL_GPIO_WritePin(ESP_EN_PORT, ESP_EN_PIN, GPIO_PIN_SET);
+    HAL_Delay(1800);                 /* 等模块启动完成 */
+    esp_rx_head = 0;                 /* 丢掉 74880 波特率的启动乱码 */
+}
 
 /* 发送一行 AT 命令（已含 \r\n，调用方传入） */
 static void esp_at_send(const char *s)
@@ -82,8 +143,43 @@ static uint8_t esp_expect(const char *cmd, const char *resp, uint32_t timeout_ms
     return 0;
 }
 
+/* 强制退出透传模式。
+ *
+ * ESP8266 在透传状态下收到 "+++" 会先回 "busy p..."，静默约 1 秒后才回 "OK"。
+ * 所以不能"发完 +++ 盲等固定时间"，必须等模块自己回 OK 才算退出成功；
+ * 失败再重试，最多 3 次。每次尝试前保证 1.2s 静默（期间不能有任何数据发往模块）。
+ *
+ * 返回 1 = 已回到 AT 模式（含"本来就不在透传"的情况），0 = 模块无响应。 */
+static uint8_t esp_force_exit_transparent(void)
+{
+    for (uint8_t i = 0; i < 3; i++)
+    {
+        esp_rx_head = 0;
+        HAL_Delay(1200);                 /* +++ 前静默 */
+        esp_at_send("+++");              /* 注意：绝对不能带 \r\n */
+        if (esp_expect(NULL, "OK", 2000)) {
+            printf("[ESP] transparent exited (try %d)\r\n", i + 1);
+            return 1;
+        }
+
+        /* 没等到 OK：也可能本来就不在透传（+++ 被当非法命令回 ERROR），
+         * 此时直接发 AT 探测，通了就说明模块在 AT 模式，无需继续试。 */
+        esp_rx_head = 0;
+        if (esp_expect("AT\r\n", "OK", 1000)) {
+            printf("[ESP] already in AT mode\r\n");
+            return 1;
+        }
+        printf("[ESP] +++ try %d failed\r\n", i + 1);
+    }
+    return 0;
+}
+
 void ESP8266_UART_Start(void)
 {
+    /* 先把 EN 脚拉高并配置成输出：模块上电时 GPIO 默认是浮空输入，
+     * EN 悬空可能让模块起不来，越早确定电平越稳 */
+    esp_en_init();
+
     /* 初始化 OTA 原始数据环形缓冲（必须在启动接收中断之前） */
     lwrb_init(&esp_raw_rb, esp_raw_buf, ESP_RAW_BUF_SIZE);
     HAL_UART_Receive_IT(&huart3, &esp_rx_byte, 1);
@@ -91,21 +187,39 @@ void ESP8266_UART_Start(void)
 
 uint8_t ESP8266_Reset(void)
 {
+    static uint8_t esp_first_boot = 1;
+
+    esp_link_lost = 0;      /* 每次重连前清掉上次的断线标志 */
+
+    /* 冷启动：MCU 刚上电时，模块可能还带着上次异常复位留下的透传状态，
+     * 软件退出不可靠 —— 直接硬复位，让它从干净状态启动。 */
+    if (esp_first_boot)
+    {
+        printf("[ESP] cold boot: hard reset module\r\n");
+        esp_hard_reset();
+        esp_first_boot = 0;
+    }
+
     /* 只有上次确实停在透传模式时才发 +++ 退出。
      * 若已在 AT 模式还发 +++，模块会把它和后面的 AT+RST 拼成
      * "+++AT+RST" 这条非法命令，回 ERROR —— 这是之前连不上的根因。 */
     if (esp_transparent)
     {
-        HAL_Delay(1000);          /* +++ 前保护时间：至少 1s 静默 */
-        esp_at_send("+++");
-        HAL_Delay(1000);          /* +++ 后保护时间 */
+        esp_force_exit_transparent();
         esp_transparent = 0;
     }
 
-    esp_rx_head = 0;
+    /* 先连试 3 次 AT：冷启动慢、串口刚上电稳定需要时间、偶尔丢首帧，
+     * 一次不通不等于卡在透传。连续 3 次都不通才走强制退出流程。 */
+    uint8_t at_ok = 0;
+    for (uint8_t i = 0; i < 3; i++)
+    {
+        esp_rx_head = 0;
+        if (esp_expect("AT\r\n", "OK", 1500)) { at_ok = 1; break; }
+        HAL_Delay(500);
+    }
 
-    /* 先发裸 AT 探测：能回 OK 说明模块在线且波特率正确 */
-    if (!esp_expect("AT\r\n", "OK", 3000))
+    if (!at_ok)
     {
         /* 打印 USART3 状态，帮助区分三种情况：
          *   err=0 且 rxstate=BUSY_RX  -> 接收中断正常，是模块没说话
@@ -117,20 +231,21 @@ uint8_t ESP8266_Reset(void)
         /* 第二种可能：MCU 复位了但模块没断电，模块还停在透传模式，
          * 此时 AT 会被当成业务数据透过 TCP 发走，不会返回 OK。
          * esp_transparent 是 RAM 变量，复位后已清零，所以上面那段
-         * 主动退出逻辑不会执行，必须在这里兜底：
-         * 强制用 +++ 退出透传后再探测一次（+++ 前后各需 1s 以上静默）。 */
+         * 主动退出逻辑不会执行，必须在这里兜底。 */
         printf("[ESP] try force exit transparent mode...\r\n");
-        HAL_Delay(1200);
-        esp_at_send("+++");
-        HAL_Delay(1200);
-        esp_rx_head = 0;
-
+        if (!esp_force_exit_transparent())
+        {
+            /* +++ 退出失败（模块可能正往 TCP 发数据，把 +++ 打断了）：
+             * 改用硬复位，这是最后也最可靠的手段 */
+            printf("[ESP] +++ failed, hard reset module\r\n");
+            esp_hard_reset();
+        }
         if (!esp_expect("AT\r\n", "OK", 3000))
         {
             printf("[ESP] still no response, check power/baud\r\n");
             return 0;
         }
-        printf("[ESP] recovered from transparent mode\r\n");
+        printf("[ESP] recovered\r\n");
     }
 
     /* 再复位；模块重启要打印启动信息，最多等 10s（原 5s 偏紧） */
@@ -371,6 +486,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
          * lwrb 满了只会写入能容纳的部分（丢弃新字节），与旧逻辑一致。 */
         lwrb_write(&esp_raw_rb, &esp_rx_byte, 1);
     } else if (esp_transparent) {
+        /* 先看模块有没有报告链路断开，再喂给 MQTT 解析 */
+        esp_check_closed(esp_rx_byte);
         /* 透传阶段：broker 回的数据喂给 MQTT 解析（CONNACK/PINGRESP） */
         MQTT_FeedByte(&g_mqtt, esp_rx_byte);
     } else {
